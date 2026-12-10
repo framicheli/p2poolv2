@@ -13,6 +13,9 @@ Status: design notes
 
 - P2PoolV2 consumes Bitcoin Core IPC mining interface, it doesn't expose an IPC API of its own.
 - The IPC client inside the `p2poolv2_api` crate. No new crate.
+- ZMQ + GBT stays as the path for Core < 30 and when `ipc_socket` is unset. It is not dead code; do not remove it.
+- Reconnection: if the socket drops or Core restarts, retry connect with backoff, then restart from `createNewBlock`. The `waitNext` timeout doubles as the liveness check.
+- CI: IPC tests need a Core 30/31 binary run with `-m node`. When none is available the test skips, it does not fail.
 
 Flow:
 
@@ -27,7 +30,8 @@ Catches:
 
 - **Protocol differs by version.** Core 31 renumbered methods (`makeMining` @2 -> @3, `submitSolution` @9 -> @7), added a context argument to `createNewBlock` and `checkBlock`, and turned `getCoinbaseTx` from a placeholder transaction into a `CoinbaseTx` struct.
     - Separate generated code per version, and on connect try Core 31's `makeMining` first, fall back to Core 30's on `Unimplemented`.
-- **`capnp-rpc` types are not `Send`.** One dedicated OS thread with a tokio `LocalSet` owns the connection. The public client is a cheap `Send + Sync` handle sending jobs over a channel, run with `spawn_local`.
+- **`capnp-rpc` types are not `Send`.** Async tasks, no dedicated OS thread (maintainers' request; core-link used `std::thread` + its own `current_thread` runtime). `start_ipc` owns a `LocalSet` and runs the `RpcSystem` and the template loop with `spawn_local`. Its future is not `Send`, so it cannot be `tokio::spawn`ed: the node awaits it on the main task (`#[tokio::main]` thread), the rest of the node stays on the worker pool.
+    - No job channel or `Send + Sync` handle: the template loop is the only caller and uses the capnp objects directly. A channel comes back only if step 5 (`submitSolution`) is built.
 - **Core 30 schema defaults `waitNext` options to 0**: always set both.
 - Templates have no `min_time` over IPC; use the header's time. Height comes from the coinbase BIP 34 push.
 
@@ -58,7 +62,7 @@ p2poolv2_api/
   src/ipc/
     mod.rs            # pub use, start_ipc
     generated/        # committed capnp output, v30 + v31
-    client.rs         # IpcClient: connect, v31->v30 fallback, LocalSet worker, thread pool
+    client.rs         # connect, v31->v30 fallback, Core-side thread handles (runs inside the LocalSet)
     template.rs       # IPC template -> lib BlockTemplate
     template_loop.rs  # createNewBlock + waitNext loop -> NotifySender
 ```
@@ -67,10 +71,10 @@ New dependencies: `capnp`, `capnp-rpc`, `tokio-util` (compat, to adapt tokio `Un
 
 ## Steps
 
-1. Port the IPC client from core-link: schemas, generated code, `client.rs`, live regtest test. Plain return types, no `bitcoin-node-api` traits.
-2. `template.rs`: IPC template -> `BlockTemplate`. First check which `BlockTemplate` fields stratum actually reads, to pick defaults for GBT-only fields (`longpollid`, `vbavailable`, etc.).
+1. Port the IPC client from core-link: schemas, generated code, `client.rs`, live regtest test. Plain return types, no `bitcoin-node-api` traits. Drop the worker thread, its runtime and the job channel; keep version fallback and Core-side thread handles.
+2. `template.rs`: IPC template -> `BlockTemplate`. First check which `BlockTemplate` fields stratum actually reads, to pick defaults for GBT-only fields (`longpollid`, `vbavailable`, etc.). Also resolve the `createNewBlock` options open question here, before wiring: the PPLNS coinbase must fit `block_reserved_weight` / sigops limits or the solved block is rejected.
 3. `template_loop.rs`: `start_ipc(socket, notify_tx)` runs `createNewBlock` then loops on `waitNext`, sending each template on `NotifySender`.
-4. Config and wiring: optional `ipc_socket` in the bitcoin config. In `p2poolv2_node/src/lib.rs`, spawn `start_ipc` when set, else keep ZMQ + GBT. Document in `config.sample.toml`.
+4. Config and wiring: optional `ipc_socket` in the bitcoin config. In `p2poolv2_node/src/lib.rs`, when set, await `start_ipc` on the main task (e.g. a branch of the `select!` in `NodeRunner::run`, not `tokio::spawn`), else keep ZMQ + GBT. Document in `config.sample.toml`.
 5. Optional, later: submission via `submitSolution` through a channel.
 
 ## Open questions
